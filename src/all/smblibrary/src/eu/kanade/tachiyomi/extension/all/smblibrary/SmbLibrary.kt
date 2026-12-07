@@ -7,6 +7,7 @@ import android.text.InputType
 import android.util.Base64
 import android.widget.Toast
 import androidx.preference.EditTextPreference
+import androidx.preference.ListPreference
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
 import eu.kanade.tachiyomi.network.GET
@@ -40,8 +41,11 @@ abstract class SmbLibrary :
         .addInterceptor(::interceptSmbImage)
         .build()
 
-    private val preferences: SharedPreferences by getPreferencesLazy()
     private val repository = SmbRepository()
+    private val mangaListing = MangaListing(repository::browse)
+    private val preferences: SharedPreferences by getPreferencesLazy {
+        registerOnSharedPreferenceChangeListener(mangaListing.preferenceChangeListener)
+    }
     private val archiveCache = ArchiveCache(repository, ::archiveCacheMaxBytes)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val placeholderHtmlBytes by lazy { createPlaceholderHtml().toByteArray(Charsets.UTF_8) }
@@ -50,13 +54,13 @@ abstract class SmbLibrary :
     }
 
     override fun fetchPopularManga(page: Int): Observable<MangasPage> = Observable.fromCallable {
-        MangasPage(listMangaFolders(MangaSort.DEFAULT), hasNextPage = false)
+        MangasPage(listMangaFolders(MangaSort.DEFAULT, refresh = true), hasNextPage = false)
     }.subscribeOn(Schedulers.io())
 
     override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> = Observable.fromCallable {
         val normalizedQuery = query.trim()
         val sort = filters.filterIsInstance<MangaSortFilter>().firstOrNull()?.selected ?: MangaSort.DEFAULT
-        val mangas = listMangaFolders(sort)
+        val mangas = listMangaFolders(sort, refresh = false)
             .filter { normalizedQuery.isEmpty() || it.title.contains(normalizedQuery, ignoreCase = true) }
         MangasPage(mangas, hasNextPage = false)
     }.subscribeOn(Schedulers.io())
@@ -68,16 +72,16 @@ abstract class SmbLibrary :
     override fun fetchMangaDetails(manga: SManga): Observable<SManga> = Observable.fromCallable {
         manga.apply {
             if (PathCodec.isRootFilesManga(url)) {
-                title = RootFilesManga.TITLE
-                description = "Files stored directly in the SMB root. PDF reading is not supported yet."
+                refreshRootFilesDetails()
             } else {
-                val path = PathCodec.mangaPath(url)
-                title = path.substringAfterLast('/')
-                description = "SMB relative path: $path"
+                val config = currentConfig()
+                refreshDirectoryDetails(
+                    list = { repository.list(config, it) },
+                    translateError = repository::translate,
+                    settings = preferences.currentMangaSettings(),
+                    openFile = { repository.openFile(config, it) },
+                )
             }
-            status = SManga.UNKNOWN
-            initialized = true
-            thumbnail_url = BundledCover.URL
         }
     }.subscribeOn(Schedulers.io())
 
@@ -104,6 +108,41 @@ abstract class SmbLibrary :
         screen.addPreference(textPreference(screen, PREF_PASSWORD, "Password", "Not shown", password = true))
         screen.addPreference(textPreference(screen, PREF_DOMAIN, "Domain", "Optional domain or workgroup"))
         screen.addPreference(textPreference(screen, PREF_TIMEOUT, "Connection timeout (ms)", "10000", defaultValue = "10000", number = true))
+        val depths = (2..MangaSettings.MAX_DEPTH).map(Int::toString).toTypedArray()
+        screen.addPreference(
+            ListPreference(screen.context).apply {
+                key = PREF_DISCOVERY_DEPTH
+                title = "Manga discovery depth"
+                entries = arrayOf("Off (legacy)") + depths
+                entryValues = arrayOf(MangaSettings.DISCOVERY_OFF.toString()) + depths
+                setDefaultValue(MangaSettings.DEFAULT_DEPTH.toString())
+                fun depthSummary(raw: String?): String {
+                    val label = entries[findIndexOfValue(parseDiscoveryDepth(raw).toString())]
+                    return "Folder levels below the root to search for a cover image or ComicInfo.xml. Off lists only the root's direct folders.\nCurrent: $label"
+                }
+                summary = depthSummary(preferences.getString(PREF_DISCOVERY_DEPTH, null))
+                setOnPreferenceChangeListener { _, newValue ->
+                    summary = depthSummary(newValue as String)
+                    true
+                }
+            },
+        )
+        screen.addPreference(
+            SwitchPreferenceCompat(screen.context).apply {
+                key = PREF_READ_COMIC_INFO
+                title = "Read ComicInfo.xml"
+                summary = "Load manga metadata and use ComicInfo.xml for discovery"
+                setDefaultValue(DEFAULT_MANGA_SETTINGS.readComicInfo)
+            },
+        )
+        screen.addPreference(
+            SwitchPreferenceCompat(screen.context).apply {
+                key = PREF_USE_COVER
+                title = "Use cover images"
+                summary = "Use top-level cover images for discovery and thumbnails instead of treating them as pages"
+                setDefaultValue(DEFAULT_MANGA_SETTINGS.useCover)
+            },
+        )
         screen.addPreference(
             textPreference(
                 screen,
@@ -144,16 +183,22 @@ abstract class SmbLibrary :
         }
 
         return when (request.url.encodedPath) {
-            BundledCover.PATH -> PageResponseFactory.fromBytes(
-                url = request.url.toString(),
-                mimeType = "image/png",
-                bytes = BundledCover.bytes,
-            )
+            BundledCover.PATH -> bundledCoverResponse(request)
+            PathCodec.COVER_LOOKUP_PATH -> smbImageResponse {
+                val config = currentConfig()
+                resolveDirectoryCover(
+                    url = request.url.toString(),
+                    list = { repository.list(config, it) },
+                    openFile = { repository.openFile(config, it) },
+                    useCover = preferences.useCoverImages(),
+                    placeholder = { bundledCoverResponse(request) },
+                )
+            }
             "/page" -> {
                 val descriptor = PathCodec.page(request.url.toString())
                 val config = currentConfig()
                 when (descriptor.type) {
-                    PageType.RemoteImage -> {
+                    PageType.RemoteImage -> smbImageResponse {
                         val handle = repository.openFile(config, descriptor.pagePath)
                         PageResponseFactory.fromRemoteFile(request.url.toString(), descriptor, handle)
                     }
@@ -173,27 +218,68 @@ abstract class SmbLibrary :
         }
     }
 
-    private fun listMangaFolders(sort: MangaSort): List<SManga> {
-        val config = currentConfig()
-        val rootEntries = repository.list(config, "")
-        val entries = buildList {
-            addAll(rootEntries.filter { it.isDirectory })
-            RootFilesManga.listingEntry(rootEntries)?.let(::add)
+    private fun bundledCoverResponse(request: Request): Response = PageResponseFactory.fromBytes(
+        url = request.url.toString(),
+        mimeType = "image/png",
+        bytes = BundledCover.bytes,
+    )
+
+    private fun listMangaFolders(sort: MangaSort, refresh: Boolean): List<SManga> {
+        val settings = preferences.currentMangaSettings()
+        return mangaListing.entries(currentConfig(), refresh, settings).toMangaList(sort, SManga::create, settings.useCover)
+    }
+
+    internal class MangaListing(
+        private val browse: (SmbConfig, DirectoryBrowser.() -> List<RemoteEntry>) -> List<RemoteEntry>,
+        private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    ) {
+        private class Discovery(
+            val namespace: String,
+            val preferenceRevision: Any,
+            val settings: MangaSettings,
+            val scannedAtMillis: Long,
+            val entries: List<RemoteEntry>,
+        )
+
+        private val scanLock = Any()
+
+        @Volatile
+        private var cached: Discovery? = null
+
+        // Connection settings not included in the archive namespace must invalidate discovery too.
+        @Volatile
+        private var preferenceRevision = Any()
+
+        val preferenceChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                null, PREF_USERNAME, PREF_PASSWORD, PREF_DOMAIN, PREF_TIMEOUT,
+                PREF_DISCOVERY_DEPTH, PREF_READ_COMIC_INFO, PREF_USE_COVER,
+                -> invalidate()
+            }
         }
-        return MangaListingSorter.sorted(
-            entries,
-            sort,
-        ).map { entry ->
-            SManga.create().apply {
-                title = entry.name
-                url = if (entry.isDirectory) {
-                    PathCodec.mangaUrl(entry.relativePath)
-                } else {
-                    PathCodec.rootFilesMangaUrl()
+
+        fun invalidate() {
+            preferenceRevision = Any()
+        }
+
+        fun entries(config: SmbConfig, refresh: Boolean, settings: MangaSettings = MangaSettings()): List<RemoteEntry> {
+            val namespace = config.cacheNamespace
+            val revision = preferenceRevision
+            val initial = cached
+            fun isFresh(snapshot: Discovery) = snapshot.namespace == namespace &&
+                snapshot.preferenceRevision === revision && snapshot.settings == settings &&
+                nowMillis() - snapshot.scannedAtMillis < DISCOVERY_TTL_MILLIS
+
+            if (!refresh && initial != null && isFresh(initial)) return initial.entries
+            return synchronized(scanLock) {
+                val current = cached
+                if (current != null && (!refresh || current !== initial) && isFresh(current)) {
+                    return@synchronized current.entries
                 }
-                status = SManga.UNKNOWN
-                initialized = true
-                thumbnail_url = BundledCover.URL
+                cached = null
+                browse(config) { discoverMangaFolders(settings, ::list) }.also { entries ->
+                    cached = Discovery(namespace, revision, settings, nowMillis(), entries)
+                }
             }
         }
     }
@@ -204,22 +290,11 @@ abstract class SmbLibrary :
             RootFilesManga.archiveChapters(repository.list(config, ""))
         } else {
             val mangaPath = PathCodec.mangaPath(manga.url)
+            val useCover = preferences.useCoverImages()
             repository.browse(config) {
                 val entries = list(mangaPath)
                 buildList {
-                    val rootImages = entries.filter { !it.isDirectory && ContentDetector.isSupportedImage(it.name) }
-                    if (rootImages.isNotEmpty()) {
-                        add(
-                            ChapterDescriptor(
-                                mangaPath = mangaPath,
-                                type = ChapterType.RootImages,
-                                chapterPath = "",
-                                name = "本卷",
-                                size = rootImages.sumOf { it.size.coerceAtLeast(0L) },
-                                lastModifiedMillis = rootImages.maxOf { it.lastModifiedMillis },
-                            ),
-                        )
-                    }
+                    rootImageChapter(mangaPath, entries, useCover)?.let(::add)
 
                     entries.filter { it.isDirectory }.forEach { folder ->
                         val childEntries = list(folder.relativePath)
@@ -272,20 +347,8 @@ abstract class SmbLibrary :
         }
     }
 
-    private fun imagePages(config: SmbConfig, chapter: ChapterDescriptor, folderPath: String): List<Page> = NaturalSort.sortedBy(
-        repository.list(config, folderPath)
-            .filter { !it.isDirectory && ContentDetector.isSupportedImage(it.name) },
-    ) { it.name }.mapIndexed { index, entry ->
-        val descriptor = PageDescriptor(
-            type = PageType.RemoteImage,
-            mangaPath = chapter.mangaPath,
-            chapterPath = chapter.chapterPath,
-            pagePath = entry.relativePath,
-            index = index,
-            size = entry.size,
-            lastModifiedMillis = entry.lastModifiedMillis,
-        )
-        Page(index, imageUrl = PathCodec.pageUrl(descriptor))
+    private fun imagePages(config: SmbConfig, chapter: ChapterDescriptor, folderPath: String): List<Page> = imagePageDescriptors(chapter, repository.list(config, folderPath), preferences.useCoverImages()).map { descriptor ->
+        Page(descriptor.index, imageUrl = PathCodec.pageUrl(descriptor))
     }
 
     private fun archivePages(config: SmbConfig, chapter: ChapterDescriptor): List<Page> {
@@ -451,6 +514,7 @@ abstract class SmbLibrary :
     override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
 
     companion object {
+        private const val DISCOVERY_TTL_MILLIS = 5 * 60 * 1000L
         private const val PREF_HOST = "smb_host"
         private const val PREF_PORT = "smb_port"
         private const val PREF_SHARE = "smb_share"
